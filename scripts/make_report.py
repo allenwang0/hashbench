@@ -1,41 +1,48 @@
-"""Build site/index.html (report-kit v1 page) and site/card.json from the
-benchmark JSON in results/. Standard library only.
+"""Build site/index.html and site/card.json (and optionally the README results
+block) from the committed benchmark JSON in results/.
 
-The page loads the vendored kit from site/kit/ (copied by
-report-design-system/kit/sync-kit.sh; never edit it)
-and draws its charts client-side from one inline JSON block. Every number on
-the page is computed here from results/*.json.
+Usage:
+  python3 scripts/make_report.py --results results --site site --command "<cmd>"
+      [--readme README.md]
 
-Statistic: the headline and the plotted lines use the median of the
-repetitions. The fastest repetition ("min") and the standard deviation are
-shown next to it so the spread is visible.
-
-Usage: python3 scripts/make_report.py --results results --site site --command "<cmd>" [--sha <run commit>]
+Python standard library only. Every number on the page is computed here from
+results/bench.json (Google Benchmark, every repetition kept),
+results/latency.json (hb_latency, every pass kept), results/machine.json, or
+from constants in the committed sources; none is typed by hand. Medians are
+the headline; min and max show the spread across repetitions. Page components
+and charts come from the vendored report kit in report-kit/.
 """
 import argparse
 import datetime
-import html
 import json
 import math
 import os
+import pathlib
+import re
+import statistics
 import subprocess
+import sys
 
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "report-kit"))
+import report_kit as rk  # noqa: E402
+from report_kit import Raw, esc  # noqa: E402
+
+REPO = "allenwang0/hashbench"
+REPO_URL = f"https://github.com/{REPO}"
+PAGE_URL = "https://allenwang0.github.io/hashbench/"
+HOME_URL = "https://allenwang0.github.io/"
 TABLES = ["LinearMap", "RobinHoodMap", "SwissMap", "std::unordered_map"]
 OPEN_TABLES = TABLES[:3]
-# Kit semantics: series-1 (blue) is the headline candidate, series-2 (orange)
-# the baseline. RobinHoodMap gets a magenta instead of kit slot 4 (yellow),
-# because yellow sits too close to the orange baseline (validated in
-# LOCAL_CSS below).
-COLORS = {"SwissMap": "var(--series-1)", "std::unordered_map": "var(--series-2)",
-          "LinearMap": "var(--series-3)", "RobinHoodMap": "var(--hb-4)"}
-ORDER = ["SwissMap", "std::unordered_map", "LinearMap", "RobinHoodMap"]
-CARD_LOAD = 0.70
-LOADS = ["0.25", "0.50", "0.70", "0.85"]
-REPO = "https://github.com/allenwang0/hashbench"
-HUB = "https://allenwang0.github.io/"
+SUBJECT = "SwissMap"
+BASELINE = "std::unordered_map"
+HERO_LOAD = "0.70"
+README_START = "<!-- results:start -->"
+README_END = "<!-- results:end -->"
+DIST_LABEL = {"uniform": "random", "sequential": "sequential"}
 
 
-# ---------- loading ----------
+# ---------------------------------------------------------------- loading
 
 def load_results(results_dir):
     def read(name):
@@ -44,177 +51,361 @@ def load_results(results_dir):
     return read("bench.json"), read("latency.json"), read("machine.json")
 
 
-def ns(entry):
+def to_ns(entry):
     scale = {"ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}[entry["time_unit"]]
     return entry["real_time"] * scale
 
 
-def stats(bench):
-    """(op, table, dist, param) -> {median, min, mean, sd, reps} in ns per operation.
+def spread(values):
+    return {"median": statistics.median(values), "min": min(values), "max": max(values), "n": len(values),
+            "runs": list(values)}
 
-    Insert benchmarks time n inserts per iteration, so they are divided by n.
+
+def repetitions(bench):
+    """(op, table, dist, param) -> spread of ns per operation over repetition rows.
+
+    Only per-repetition rows count; Google Benchmark's aggregate rows (mean,
+    median, min) are ignored so the statistics here are computed one way.
+    Insert rows time a whole build, so they are divided by the key count.
     """
-    out = {}
+    runs = {}
     for b in bench["benchmarks"]:
-        if b.get("error_occurred") or b.get("run_type") != "aggregate":
-            continue
-        name = b.get("aggregate_name")
-        if name not in ("median", "min", "mean", "stddev"):
+        if b.get("run_type", "iteration") != "iteration" or b.get("error_occurred"):
             continue
         op, table, dist, param = b["run_name"].split("/")[:4]
-        v = ns(b) / (float(param) if op == "insert" else 1.0)
-        rec = out.setdefault((op, table, dist, param), {"reps": b.get("repetitions", 1)})
-        rec["sd" if name == "stddev" else name] = v
-    return {k: v for k, v in out.items() if "median" in v and "min" in v}
+        value = to_ns(b) / float(param) if op == "insert" else to_ns(b)
+        runs.setdefault((op, table, dist, param), []).append(value)
+    if not runs:
+        raise ValueError("bench.json has no per-repetition rows; rerun scripts/run_bench.sh")
+    return {key: spread(v) for key, v in runs.items()}
 
 
-def get(st, op, table, dist, param):
-    return st.get((op, table, dist, param))
+def latency_stats(latency):
+    """(table, lookup, load) -> {p50, p90, p99} medians across passes, plus pass count."""
+    out = {}
+    for r in latency["rows"]:
+        stats = {}
+        for p in ("p50", "p90", "p99"):
+            vals = r[f"{p}_ns"]
+            vals = vals if isinstance(vals, list) else [vals]
+            stats[p] = statistics.median(vals)
+            stats["passes"] = len(vals)
+        if not (stats["p50"] <= stats["p90"] <= stats["p99"]) or not all(
+                math.isfinite(stats[p]) for p in ("p50", "p90", "p99")):
+            raise ValueError(f"bad latency row for {r['table']}: {stats}")
+        out[(r["table"], r["lookup"], f"{r['load']:.2f}")] = stats
+    return out
 
 
-def med(st, op, table, dist, param):
-    r = get(st, op, table, dist, param)
-    return r["median"] if r else None
+def git_last_commit(rel):
+    """Commit that last changed a committed file, so links point at a SHA."""
+    try:
+        out = subprocess.run(["git", "log", "-1", "--format=%H", "--", rel], cwd=ROOT, capture_output=True,
+                             text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return out or None
 
 
-def params(st, op, dist):
-    ps = {p for (o, _, d, p) in st if o == op and d == dist}
-    return sorted(ps, key=float)
+def source_text(rel):
+    return (ROOT / rel).read_text(encoding="utf-8")
 
 
-def repetitions(st):
-    return max((r["reps"] for r in st.values()), default=1)
+def constant(rel, name):
+    match = re.search(rf"\b{re.escape(name)}\s*=\s*([^;]+);", source_text(rel))
+    if not match:
+        raise ValueError(f"{name} not found in {rel}")
+    return int(match.group(1).replace("'", "").strip())
 
 
-# ---------- formatting (spec section 21) ----------
-
-def f3(v):
-    """3 significant figures."""
-    if v is None or not math.isfinite(v):
-        return "n/a"
-    if v >= 100:
-        return f"{v:.0f}"
-    if v >= 10:
-        return f"{v:.1f}"
-    return f"{v:.2f}"
+def line_of(rel, needle, end=None):
+    lines = source_text(rel).splitlines()
+    first = next(i for i, line in enumerate(lines, 1) if needle in line)
+    if end is None:
+        return first, first
+    return first, next(i for i, line in enumerate(lines, 1) if i >= first and end in line)
 
 
-def ratio(a, b):
-    r = a / b
-    return f"{r:.2f}×" if r < 10 else f"{r:.1f}×" if r < 100 else f"{r:.0f}×"
+def facts_from_sources():
+    loads = {}
+    for table, rel in (("LinearMap", "include/hashbench/linear_map.h"),
+                       ("RobinHoodMap", "include/hashbench/robin_hood_map.h"),
+                       ("SwissMap", "include/hashbench/swiss_map.h")):
+        loads[table] = (constant(rel, "kMaxLoadNum"), constant(rel, "kMaxLoadDen"))
+    return {
+        "max_load": loads,
+        "group": constant("include/hashbench/swiss_map.h", "kGroupWidth"),
+        "fuzz_seeds": constant("tests/fuzz_test.cpp", "kSeeds"),
+        "fuzz_ops": constant("tests/fuzz_test.cpp", "kOpsPerSeed"),
+        "fuzz_shapes": source_text("tests/fuzz_test.cpp").count("TYPED_TEST(FuzzTest,"),
+        "fuzz_maps": len(OPEN_TABLES),
+    }
 
 
-def pct(load):
-    return f"{round(float(load) * 100)}&#8239;%"
+# ---------------------------------------------------------------- formatting
+
+def fmt_ns(v):
+    """Nanoseconds: one decimal under 100 ns (sub-ns resolution from millions of
+    iterations), integers above."""
+    return f"{v:.1f}" if v < 100 else f"{v:,.0f}"
 
 
-def fmt_count(n):
+def ns(v):
+    return rk.num(fmt_ns(v), "ns")
+
+
+def ratio_text(v):
+    return f"{v:.2f}×"
+
+
+def pct(v):
+    return f"{v * 100:.1f}%" if abs(v) < 0.1 else f"{v * 100:.0f}%"
+
+
+def count(n):
     n = int(n)
-    if n >= 1 << 20:
-        return f"{n >> 20}M"
-    if n >= 1 << 10:
-        return f"{n >> 10}K"
-    return str(n)
+    if n >= 1_000_000:
+        return rk.num(f"{n / 1e6:g}", "M") if n % 1_000_000 == 0 else f"{n:,}"
+    return f"{n:,}"
 
 
-def esc(s):
-    return html.escape(str(s), quote=True)
+def load_pct(param):
+    return f"{float(param) * 100:.0f}%"
 
 
-# ---------- claims computed from the data ----------
-
-def fastest_table(st, op, dist, param, tables=TABLES):
-    vals = [(med(st, op, t, dist, param), t) for t in tables]
-    vals = [v for v in vals if v[0] is not None]
-    return min(vals)[1] if vals else None
+def runs_text(n):
+    return "single run" if n == 1 else f"median of {n} runs"
 
 
-def swiss_leads_from(st, ops, dists):
-    """Smallest load from which SwissMap has the lowest median for every op and
-    dist at that load and every higher load; None if it never does."""
-    ok_from = None
-    for p in reversed(LOADS):
-        if all(fastest_table(st, o, d, p) == "SwissMap" for o in ops for d in dists
-               if params(st, o, d) and p in params(st, o, d)):
-            ok_from = p
-        else:
-            break
-    return ok_from
+def utc_stamp(date):
+    return datetime.datetime.fromisoformat(date).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def std_wins_all(st, op, dist):
-    ps = params(st, op, dist)
-    return bool(ps) and all(fastest_table(st, op, dist, p) == "std::unordered_map" for p in ps)
+def loadavg_text(values):
+    return " / ".join(f"{v:.2f}" for v in values) if values else None
 
 
-def latency_rows(latency, lookup, load):
-    rows = [(r["table"], r["p50_ns"], r["p90_ns"], r["p99_ns"]) for r in latency["rows"]
-            if r["lookup"] == lookup and abs(r["load"] - load) < 1e-9]
-    return sorted(rows, key=lambda r: TABLES.index(r[0]))
+# ---------------------------------------------------------------- derived numbers
+
+def derive(bench, latency, machine):
+    """Every number the page, card and README show."""
+    reps = repetitions(bench)
+    lat = latency_stats(latency)
+    loads = sorted({p for (op, _, d, p) in reps if op == "lookup_hit" and d == "uniform"}, key=float)
+    sizes = sorted({p for (op, _, d, p) in reps if op == "insert"}, key=int)
+    big = sizes[-1]
+    hit = lambda t, dist="uniform", load=HERO_LOAD: reps[("lookup_hit", t, dist, load)]
+    sw, std = hit(SUBJECT), hit(BASELINE)
+    lat_load = HERO_LOAD
+    miss = {t: lat[(t, "miss", lat_load)] for t in TABLES if (t, "miss", lat_load) in lat}
+    ins = {(t, d): reps[("insert", t, d, big)] for t in TABLES for d in ("uniform", "sequential")}
+    n_reps = {s["n"] for s in reps.values()}
+    fastest_at = {p: min((t for t in TABLES if ("lookup_hit", t, "uniform", p) in reps),
+                         key=lambda t: hit(t, load=p)["median"]) for p in loads}
+    sw_curve = [hit(SUBJECT, load=p)["median"] for p in loads]
+    seq_lookup = {t: hit(t, "sequential")["median"] / hit(t)["median"] for t in TABLES}
+    ins_seq = {t: ins[(t, "sequential")]["median"] / ins[(t, "uniform")]["median"] for t in TABLES}
+    lc = latency["context"]
+    iters = {b["iterations"] for b in bench["benchmarks"]
+             if b["run_name"].startswith("lookup_hit/") and b.get("run_type", "iteration") == "iteration"}
+    return {
+        "lookup_iters": min(iters),
+        "reps": reps, "lat": lat, "loads": loads, "big": big,
+        "n": min(n_reps), "n_max": max(n_reps),
+        "sw": sw, "std": std, "ratio": std["median"] / sw["median"],
+        "ratio_floor": std["min"] / sw["max"],
+        "fastest_at": fastest_at, "sw_curve": sw_curve,
+        "miss": miss, "lat_load": lat_load,
+        "passes": min(s["passes"] for s in lat.values()),
+        "resolution": lc["clock_tick_ns"] / lc["batch"],
+        "ins": ins, "ins_seq": ins_seq, "seq_lookup": seq_lookup,
+        "keys_at": round(float(HERO_LOAD) * int(bench["context"]["slots"])),
+        "load_before": machine.get("load_before"), "load_after": machine.get("load_after"),
+    }
 
 
-def grown_tables(bench, dist, slots):
-    """Open-addressing tables whose churn run ended above the fixed slot count."""
-    out = set()
-    for b in bench["benchmarks"]:
-        op, table, d, _ = b["run_name"].split("/")[:4]
-        if op == "churn" and d == dist and table in OPEN_TABLES and b.get("final_capacity", 0) > slots:
-            out.add(table)
-    return sorted(out)
+# ---------------------------------------------------------------- charts
+
+def hero_chart(d, uid, width):
+    rows = [{"label": t, "value": d["reps"][("lookup_hit", t, "uniform", HERO_LOAD)]["median"],
+             "lo": d["reps"][("lookup_hit", t, "uniform", HERO_LOAD)]["min"],
+             "hi": d["reps"][("lookup_hit", t, "uniform", HERO_LOAD)]["max"], "accent": t == SUBJECT}
+            for t in TABLES]
+    desc = "; ".join(f"{r['label']} median {rk.num(fmt_ns(r['value']), 'ns')} (range {fmt_ns(r['lo'])} to {fmt_ns(r['hi'])})"
+                     for r in rows) + f"; {d['n']} repetitions each."
+    return rk.bar_chart(rows, uid=uid, width=width,
+                        title=f"Median successful lookup time at {load_pct(HERO_LOAD)} load, random keys",
+                        desc=desc,
+                        axis_title="ns per lookup, bars from zero, whiskers min–max" if width >= 420
+                        else "ns per lookup; whiskers min–max",
+                        fmt=lambda v: rk.num(fmt_ns(v), "ns"))
 
 
-# ---------- chart data for the page ----------
-
-def panel(st, op, dist):
-    ps = params(st, op, dist)
-    xs = [math.log2(float(p)) if op == "insert" else float(p) for p in ps]
+def band_chart(d, uid, width, height, tables, op="lookup_hit", dist="uniform"):
+    """Median line per table with a min–max band across repetitions; x = load factor."""
+    reps, loads = d["reps"], d["loads"]
     series = []
-    for t in ORDER:
-        recs = [get(st, op, t, dist, p) for p in ps]
-        if not any(recs):
-            continue
-        series.append({
-            "key": t, "name": t, "color": COLORS[t],
-            "y": [round(r["median"], 3) if r else None for r in recs],
-            "min": [round(r["min"], 3) if r else None for r in recs],
-            "sd": [round(r.get("sd", 0.0), 3) if r else None for r in recs],
-            # Band: median +/- 1 sd, cut off at the fastest repetition
-            # (no repetition was faster than "min").
-            "lo": [round(max(r["min"], r["median"] - r.get("sd", 0.0)), 3) if r else None for r in recs],
-            "hi": [round(r["median"] + r.get("sd", 0.0), 3) if r else None for r in recs],
-        })
-    return {"x": xs, "params": ps, "series": series}
+    for t in tables:
+        pts = [(float(p), reps[(op, t, dist, p)]) for p in loads if (op, t, dist, p) in reps]
+        if pts:
+            series.append((t, pts))
+    narrow = width < 420
+    label_w = max(rk.text_width(t, 12 if narrow else 13) for t, _ in series) + 14
+    ml, mr, mt, mb = 40, 16 if narrow else label_w, 52 if narrow else 30, 46
+    ymax = max(s["max"] for _, pts in series for _, s in pts)
+    yt = rk.nice_ticks(0, ymax, 5)
+    xs = [float(p) for p in loads]
+    x0, x1 = 0.2, max(xs) + 0.05
+    px = lambda v: ml + (width - ml - mr) * (v - x0) / (x1 - x0)
+    py = lambda v: height - mb - (height - mt - mb) * v / yt[-1]
+    parts = []
+    for t in yt:
+        parts.append(f'<path class="c-grid" d="M{ml} {rk.coord(py(t))}H{rk.coord(width - mr)}"/>')
+        parts.append(rk.svg_text(ml - 8, py(t) + 4, f"{t:g}", "c-tick", "end"))
+    for x in xs:
+        parts.append(rk.svg_text(px(x), height - mb + 18, f"{x * 100:.0f}%", "c-tick", "middle"))
+    parts.append(f'<path class="c-axis" d="M{ml} {rk.coord(height - mb)}H{rk.coord(width - mr)}"/>')
+    ends = []
+    for t, pts in sorted(series, key=lambda s: s[0] == SUBJECT):
+        accent = t == SUBJECT
+        top = "".join(("M" if k == 0 else "L") + f"{rk.coord(px(x))} {rk.coord(py(s['max']))}" for k, (x, s) in enumerate(pts))
+        bottom = "".join(f"L{rk.coord(px(x))} {rk.coord(py(s['min']))}" for x, s in reversed(pts))
+        fill = "var(--accent)" if accent else "var(--data-muted)"
+        if t in (SUBJECT, BASELINE):  # two bands stay legible; the rest are in the data table
+            parts.append(f'<path d="{top}{bottom}Z" style="fill:{fill};fill-opacity:{0.22 if accent else 0.3}"/>')
+        line = "".join(("M" if k == 0 else "L") + f"{rk.coord(px(x))} {rk.coord(py(s['median']))}" for k, (x, s) in enumerate(pts))
+        parts.append(f'<path class="{"c-line-accent" if accent else "c-stroke-muted"}" stroke-width="{2 if accent else 1.5}" d="{line}"/>')
+        for x, s in pts:
+            parts.append(f'<circle cx="{rk.coord(px(x))}" cy="{rk.coord(py(s["median"]))}" r="{3.5 if accent else 3}" '
+                         f'class="{"c-accent" if accent else "c-muted"}"/>')
+        lx, ls = pts[-1]
+        ends.append([py(ls["median"]) + 4, px(lx) + 8, t, accent])
+    # keep end labels at least 15 px apart, top to bottom
+    ends.sort(key=lambda e: e[0])
+    for i in range(1, len(ends)):
+        ends[i][0] = max(ends[i][0], ends[i - 1][0] + 15)
+    if narrow:  # too little room for end labels: a legend above the plot, in plotting order
+        lx = 0.0
+        for _, _, t, accent in sorted(ends, key=lambda e: not e[3]):
+            cls = "c-line-accent" if accent else "c-stroke-muted"
+            parts.append(f'<path class="{cls}" stroke-width="2" d="M{rk.coord(lx)} 34H{rk.coord(lx + 16)}"/>')
+            parts.append(rk.svg_text(lx + 21, 38, t, "c-label c-hi" if accent else "c-label"))
+            lx += 21 + rk.text_width(t, 12) + 18
+    else:
+        for y, x, t, accent in ends:
+            parts.append(rk.svg_text(x, y, t, "c-label c-hi" if accent else "c-label"))
+    parts.append(rk.svg_text(ml if not narrow else 0, 14, "ns per lookup (median; band = min–max)"
+                             if not narrow else "ns per lookup (median, min–max band)", "c-title"))
+    parts.append(rk.svg_text(width - mr, height - 8, "Load factor (entries ÷ slots)", "c-title", "end"))
+    desc = "; ".join(f"{t}: " + ", ".join(f"{x * 100:.0f}% {rk.num(fmt_ns(s['median']), 'ns')}" for x, s in pts) for t, pts in series)
+    return rk.svg(uid, width, height, f"Median successful lookup time by load factor, {DIST_LABEL[dist]} keys",
+                  desc + f". Median of {d['n']} repetitions; band spans min to max.", "".join(parts))
 
 
-def chart_data(st, latency):
-    data = {"panels": {}, "latency": {}}
-    for op in ("lookup_hit", "lookup_miss", "churn", "insert"):
-        data["panels"][op] = {d: panel(st, op, d) for d in ("uniform", "sequential")}
-    for lk in ("hit", "miss"):
-        data["latency"][lk] = [{"table": t, "color": COLORS[t], "p50": p50, "p90": p90, "p99": p99}
-                               for t, p50, p90, p99 in sorted(latency_rows(latency, lk, CARD_LOAD), key=lambda r: ORDER.index(r[0]))]
-    return data
+def ladder(d, uid, width):
+    """Miss latency p50 (dot), p90 (small dot), p99 (ring, labelled) per table, linear axis from zero."""
+    rows = [(t, d["miss"][t]) for t in TABLES if t in d["miss"]]
+    narrow = width < 420
+    name_w = 0 if narrow else max(rk.text_width(t) for t, _ in rows) + 16
+    row_h = 46 if narrow else 34
+    top = 44
+    plot_l, plot_r = name_w or 12, width - 56
+    xt = rk.nice_ticks(0, max(s["p99"] for _, s in rows) * 1.05, 5)
+    x = lambda v: plot_l + (plot_r - plot_l) * v / xt[-1]
+    bottom = top + row_h * len(rows)
+    parts = []
+    for t in xt:
+        parts.append(f'<path class="c-grid" d="M{rk.coord(x(t))} {top - 8}V{rk.coord(bottom)}"/>')
+        parts.append(rk.svg_text(x(t), bottom + 16, f"{t:g}", "c-tick", "middle"))
+    res = d["resolution"]
+    # key, top-right: ring p99, small dot p90, dot p50
+    kx = plot_r + 40
+    for label, shape in (("p99", "ring"), ("p90", "small"), ("p50", "dot")):
+        parts.append(rk.svg_text(kx, 14, label, "c-title", "end"))
+        cx = kx - rk.text_width(label, 12) - 12
+        parts.append({"ring": f'<circle cx="{rk.coord(cx)}" cy="10" r="4" class="c-stroke-muted" stroke-width="1.5"/>',
+                      "small": f'<circle cx="{rk.coord(cx)}" cy="10" r="3" class="c-muted"/>',
+                      "dot": f'<circle cx="{rk.coord(cx)}" cy="10" r="4.5" class="c-muted"/>'}[shape])
+        kx = cx - 16
+    for i, (t, s) in enumerate(rows):
+        accent = t == SUBJECT
+        cy = top + i * row_h + (row_h - 8 if narrow else row_h / 2)
+        if narrow:
+            parts.append(rk.svg_text(0, cy - 14, t, "c-label c-hi" if accent else "c-label"))
+        else:
+            parts.append(rk.svg_text(name_w - 12, cy + 4.5, t, "c-label c-hi" if accent else "c-label", "end"))
+        stroke = "c-stroke-accent" if accent else "c-stroke-muted"
+        fill = "c-accent" if accent else "c-muted"
+        parts.append(f'<g data-row="{esc(t)}">')
+        parts.append(f'<path class="{stroke}" stroke-width="2" d="M{rk.coord(x(s["p50"]))} {rk.coord(cy)}H{rk.coord(x(s["p99"]))}"/>')
+        parts.append(f'<circle cx="{rk.coord(x(s["p90"]))}" cy="{rk.coord(cy)}" r="3" class="{fill}"/>')
+        parts.append(f'<circle cx="{rk.coord(x(s["p50"]))}" cy="{rk.coord(cy)}" r="5" class="{fill}"/>')
+        parts.append(f'<circle cx="{rk.coord(x(s["p99"]))}" cy="{rk.coord(cy)}" r="4.5" class="{stroke}" stroke-width="2" style="fill:var(--surface)"/>')
+        parts.append(rk.svg_text(x(s["p99"]) + 9, cy + 4, fmt_ns(s["p99"]), "c-tick"))
+        parts.append("</g>")
+    if not narrow:  # on a phone the labels sit above the rows, where an axis line would cross them
+        parts.append(f'<path class="c-axis" d="M{rk.coord(plot_l)} {top - 8}V{rk.coord(bottom)}"/>')
+    parts.append(rk.svg_text(plot_r, bottom + 36, "ns per lookup (64-lookup batch average), axis from zero", "c-title", "end")
+                 if not narrow else rk.svg_text(plot_r, bottom + 36, "ns per lookup, from zero", "c-title", "end"))
+    desc = "; ".join(f"{t} p50 {fmt_ns(s['p50'])}, p90 {fmt_ns(s['p90'])}, p99 {rk.num(fmt_ns(s['p99']), 'ns')}" for t, s in rows)
+    return rk.svg(uid, width, bottom + 44,
+                  f"Unsuccessful lookup latency percentiles at {load_pct(d['lat_load'])} load",
+                  desc + f". Median across {d['passes']} passes; timer resolution about {rk.num(format(res, '.1f'), 'ns')} per lookup.",
+                  "".join(parts))
 
 
-# ---------- card.json ----------
+def insert_chart(d, uid, width):
+    rows = []
+    for t in TABLES:
+        for dist in ("uniform", "sequential"):
+            s = d["ins"][(t, dist)]
+            rows.append({"label": f"{t}, {DIST_LABEL[dist]}", "value": s["median"], "lo": s["min"], "hi": s["max"],
+                         "accent": t == SUBJECT})
+    desc = "; ".join(f"{r['label']} {rk.num(fmt_ns(r['value']), 'ns')} per key (range {fmt_ns(r['lo'])} to {fmt_ns(r['hi'])})"
+                     for r in rows)
+    return rk.bar_chart(rows, uid=uid, width=width,
+                        title=f"Insert time per key, building {int(d['big']):,} keys from empty",
+                        desc=desc + f"; median of {d['n']} repetitions.",
+                        axis_title="ns per insert, growth included; bars from zero, whiskers min–max" if width >= 420
+                        else "ns per insert; whiskers min–max",
+                        fmt=lambda v: rk.num(fmt_ns(v), "ns"))
 
-def git_sha():
-    return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
-                          check=True).stdout.strip()
+
+def swar_svg(uid, width, group):
+    """Schematic of one SwissMap probe step: 8 control bytes compared at once."""
+    cell = min(40, (width - 8) / group)
+    h = 104
+    parts = [rk.svg_text(0, 14, f"One probe step reads {group} control bytes as one 64-bit word", "c-title")]
+    kinds = ["full", "empty", "full", "match", "deleted", "full", "empty", "full"][:group]
+    for i, k in enumerate(kinds):
+        x = i * cell
+        cls = {"match": "c-accent", "empty": "c-band"}.get(k, "c-node-sunk")
+        dashed = ' style="stroke:var(--text-3);stroke-dasharray:3 2;fill:none"' if k == "empty" else ""
+        parts.append(f'<rect x="{rk.coord(x + 2)}" y="28" width="{rk.coord(cell - 4)}" height="{rk.coord(cell - 4)}" rx="6" '
+                     f'class="{cls}"{dashed}/>')
+        mark = {"full": "h2", "match": "h2", "empty": "", "deleted": "×"}[k]
+        if mark:
+            on_fill = 'style="fill:var(--surface)" ' if k == "match" else ""
+            parts.append(f'<text x="{rk.coord(x + cell / 2)}" y="{rk.coord(28 + cell / 2 + 1)}" '
+                         f'class="{"c-label" if k != "match" else "c-value"}" text-anchor="middle" '
+                         f'{on_fill}>{mark}</text>')
+    mx = 3 * cell + cell / 2
+    parts.append(f'<path class="c-line-accent" d="M{rk.coord(mx)} {rk.coord(28 + cell)}V{rk.coord(28 + cell + 14)}"/>')
+    parts.append(rk.svg_text(min(mx, width - 150), 28 + cell + 30, "tag matches: compare this key", "c-label c-hi"))
+    return rk.svg(uid, width, h, "SwissMap probe step",
+                  f"A group of {group} control bytes: full slots hold a 7-bit tag of the key's hash, others are empty or "
+                  f"deleted. One 64-bit comparison flags the slots whose tag matches; only those keys are compared.",
+                  "".join(parts))
 
 
-def build_card(latency, command, sha, generated_at):
-    rows = latency_rows(latency, "miss", CARD_LOAD)
-    for label, p50, p90, p99 in rows:
-        if not (all(math.isfinite(v) for v in (p50, p90, p99)) and p50 <= p90 <= p99):
-            raise ValueError(f"bad latency row for {label}: {p50}, {p90}, {p99}")
-    open_rows = [r for r in rows if r[0] in OPEN_TABLES]
-    best = min(open_rows, key=lambda r: r[3])
-    std = next((r for r in rows if r[0] == "std::unordered_map"), None)
-    takeaway = f"{best[0]} p99 miss lookup {f3(best[3])} ns at load {CARD_LOAD:.2f}"
-    if std:
-        takeaway += f" vs {f3(std[3])} ns for std::unordered_map"
-    takeaway += "."
+# ---------------------------------------------------------------- card and README
+
+def build_card(d, latency, command, sha, generated_at):
+    sw = d["sw"]
+    rows = [{"label": t, "low": round(s["min"], 2), "mid": round(s["median"], 2), "high": round(s["max"], 2)}
+            for t in TABLES for s in [d["reps"][("lookup_hit", t, "uniform", HERO_LOAD)]]]
+    takeaway = (f"{SUBJECT} median lookup {rk.num(fmt_ns(sw['median']), 'ns')} at {load_pct(HERO_LOAD)} load vs "
+                f"{rk.num(fmt_ns(d['std']['median']), 'ns')} for {BASELINE} ({runs_text(d['n'])}).")
     return {
         "schema_version": 1,
         "repo": "hashbench",
@@ -222,392 +413,418 @@ def build_card(latency, command, sha, generated_at):
         "generated_at": generated_at,
         "command": command,
         "data_note": (f"Synthetic keys from a fixed seed ({latency['context']['seed']}), "
-                      f"{latency['context']['slots']} slots, uniform 64-bit keys, one machine."),
-        "metric": {"label": f"{best[0]} p99 unsuccessful lookup at load {CARD_LOAD:.2f}",
-                   "value": round(best[3], 2), "unit": "ns", "higher_is_better": False},
+                      f"{latency['context']['slots']} slots, random 64-bit keys, one machine."),
+        "metric": {"label": f"{SUBJECT} median successful lookup at load {HERO_LOAD}",
+                   "value": round(sw["median"], 2), "unit": "ns", "higher_is_better": False},
         "takeaway": takeaway[:140],
         "chart": {
             "type": "interval",
-            "x_label": f"Unsuccessful lookup latency at load {CARD_LOAD:.2f} (p50, p90, p99)",
+            "x_label": f"Successful lookup at load {HERO_LOAD}, min / median / max of {d['n']} runs",
             "x_unit": "ns",
             "x_scale": "linear",
-            "rows": [{"label": r[0], "low": round(r[1], 2), "mid": round(r[2], 2), "high": round(r[3], 2)}
-                     for r in rows],
+            "rows": rows,
         },
     }
 
 
-# ---------- page ----------
-
-LOCAL_CSS = """
-/* hashbench local styles (report.local). Fourth series colour: kit slot 4 (yellow)
-   is within dE 14 of the orange baseline, so this report uses magenta instead.
-   Validated with the dataviz palette validator, all pairs, light and dark. */
-:root{--hb-4:#c2449a}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--hb-4:#c255b0}}
-:root[data-theme="dark"]{--hb-4:#c255b0}
-.hb-pair{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:8px}
-.hb-pair h4{font-size:14px;font-weight:600;color:var(--ink-2);margin:12px 0 0}
-.hb-pair .legend{display:none}
-@media (max-width:767px){.hb-pair{grid-template-columns:1fr;gap:8px}}
-.hb-legend{margin-top:16px}
-.hb-legend .key{display:inline-block;width:16px;height:3px;border-radius:2px;vertical-align:middle}
-.hero .caveat{margin-top:24px;max-width:720px}
-.paired .track .b{min-width:4px}
-h1,h2,h3{overflow-wrap:break-word}
-"""
-
-LOCAL_JS = r"""
-addEventListener("DOMContentLoaded", function () {
-  var D = RK.data("hb-data"), f3 = function (v) { return v == null ? "—" : v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2); };
-  var cnt = function (v) { var n = Math.round(Math.pow(2, v)); return n >= 1048576 ? (n / 1048576) + "M" : n >= 1024 ? (n / 1024) + "K" : String(n); };
-  function fresh(id) { var el = document.getElementById(id), n = el.cloneNode(false); el.replaceWith(n); return n; }
-  // One persistent chart element per (figure, op, dist): kit charts keep a ResizeObserver on their element,
-  // so charts are drawn once and shown/hidden rather than redrawn into a replaced node.
-  function slot(fig, op, d) {
-    var host = document.getElementById(fig + "-" + d), id = fig + "-" + op + "-" + d, el = document.getElementById(id), made = !el;
-    if (made) { el = document.createElement("div"); el.id = id; host.appendChild(el); }
-    Array.prototype.forEach.call(host.children, function (c) { c.hidden = c !== el; });
-    return made ? el : null;
-  }
-  function draw(fig, op) {
-    var cfg = FIGS[fig], P = D.panels[op], ymax = 0;
-    ["uniform", "sequential"].forEach(function (d) { P[d].series.forEach(function (s) { s.hi.forEach(function (v) { if (v != null && v > ymax) ymax = v; }); }); });
-    ["uniform", "sequential"].forEach(function (d) {
-      var p = P[d], isIns = op === "insert", el = slot(fig, op, d);
-      if (!el) return;
-      RKCharts.line(el, {
-        x: p.x, series: p.series.map(function (s) { return { key: s.key, name: s.name, color: s.color, y: s.y, lo: s.lo, hi: s.hi }; }),
-        xLabel: cfg.xLabel, yLabel: cfg.yLabel, yUnit: "ns", ymax: ymax, endLabels: false, format: function (v) { return +v.toPrecision(3) + ""; },
-        xTicks: p.x, xFormat: isIns ? cnt : function (v) { return Math.round(v * 100) + " %"; },
-        title: cfg.title + ", " + (d === "uniform" ? "random" : "sequential") + " keys", height: 260
-      });
-    });
-    var rows = [];
-    ["uniform", "sequential"].forEach(function (d) { var p = D.panels[op][d]; p.series.forEach(function (s) { p.x.forEach(function (x, i) { if (s.y[i] == null) return;
-      rows.push({ k: d === "uniform" ? "Random" : "Sequential", t: s.name, x: op === "insert" ? cnt(x) : Math.round(x * 100) + " %", m: f3(s.y[i]), f: f3(s.min[i]), sd: f3(s.sd[i]) }); }); }); });
-    RKCharts.table(fresh(fig + "-table"), { caption: cfg.title + " — ns per operation, " + D.reps + " repetitions", columns: [
-      { key: "k", label: "Keys" }, { key: "t", label: "Table", align: "left" }, { key: "x", label: op === "insert" ? "Keys inserted" : "Load" },
-      { key: "m", label: "Median (ns)" }, { key: "f", label: "Fastest (ns)" }, { key: "sd", label: "Std dev (ns)" }], rows: rows });
-    var seg = document.querySelector("#" + fig + " [data-hb-view] [aria-checked='true']"), table = seg && seg.dataset.value === "table";
-    document.getElementById(fig + "-table").hidden = !table; document.getElementById(fig + "-plots").hidden = table;
-  }
-  var FIGS = {
-    "f-lookup": { title: "Lookup time vs load", xLabel: "Load factor (entries / slots)", yLabel: "Time per lookup (ns)" },
-    "f-churn": { title: "Erase + insert time vs load", xLabel: "Starting load factor", yLabel: "Time per erase + insert (ns)" },
-    "f-insert": { title: "Insert time vs keys inserted", xLabel: "Keys inserted from empty (log scale)", yLabel: "Time per insert, growth included (ns)" }
-  };
-  // Chart/Table toggles for the two-panel figures (kit toggles handle .plot, these hide the panel wrapper).
-  document.querySelectorAll("[data-hb-view]").forEach(function (seg) {
-    var fig = seg.closest(".figure").id;
-    RK.segmented(seg, function (v) { document.getElementById(fig + "-plots").hidden = v !== "chart"; document.getElementById(fig + "-table").hidden = v !== "table"; });
-  });
-  RK.segmented("#lookup-op", function (v) { draw("f-lookup", v); document.getElementById("lookup-live").textContent = v === "lookup_hit" ? "Showing successful lookups." : "Showing unsuccessful lookups."; }, { param: "lookup" });
-  draw("f-churn", "churn"); draw("f-insert", "insert");
-  function lat(lk) {
-    var L = D.latency[lk];
-    return { label: lk === "hit" ? "Successful" : "Unsuccessful", series: L.reduce(function (o, r) { o[r.table] = { lo: r.p50, mid: r.p50, hi: r.p99, mark: r.p99, tip: "p50 " + f3(r.p50) + " · p90 " + f3(r.p90) + " · p99 " + f3(r.p99) + " ns" }; return o; }, {}) };
-  }
-  var LS = D.latency.hit.map(function (r) { return { key: r.table, name: r.table, color: r.color }; });
-  RKCharts.dotRange("#lat-plot", { rows: [lat("hit"), lat("miss")], series: LS, xLabel: "Time per lookup, batch mean (ns)", unit: "ns", xmin: 0, title: "Per-lookup latency percentiles at 70 % load" });
-  var lrows = []; ["hit", "miss"].forEach(function (lk) { D.latency[lk].forEach(function (r) { lrows.push({ k: lk === "hit" ? "Successful" : "Unsuccessful", t: r.table, a: f3(r.p50), b: f3(r.p90), c: f3(r.p99) }); }); });
-  RKCharts.table("#lat-table", { caption: "Per-lookup latency at 70 % load, ns (each sample = mean of one batch)", columns: [{ key: "k", label: "Lookup" }, { key: "t", label: "Table", align: "left" }, { key: "a", label: "p50" }, { key: "b", label: "p90" }, { key: "c", label: "p99" }], rows: lrows });
-  document.getElementById("lat-table").hidden = true;
-});
-"""
+def readme_block(d, facts, machine):
+    total = facts["fuzz_seeds"] * facts["fuzz_ops"] * facts["fuzz_shapes"]
+    lines = [README_START,
+             f"- **{ratio_text(d['ratio'])} faster lookups** for SwissMap than `{BASELINE}` at "
+             f"{load_pct(HERO_LOAD)} full: {ns(d['sw']['median'])} vs {ns(d['std']['median'])}, random keys, "
+             f"{runs_text(d['n'])} on an {machine['cpu']}.",
+             f"- **SIMD-style probing in plain C++**: SwissMap checks {facts['group']} slots at once with bit tricks "
+             f"on one 64-bit integer, no CPU-specific instructions.",
+             f"- **Fuzzed**: {total:,} random operations per map ({facts['fuzz_seeds']} seeds × "
+             f"{facts['fuzz_ops']:,} × {facts['fuzz_shapes']} key shapes), checked step by step against "
+             f"`{BASELINE}`, also under ASan and UBSan.",
+             "",
+             f"| Table | Lookup, {load_pct(HERO_LOAD)} load | Insert per key, {int(d['big']):,} keys |",
+             "| --- | ---: | ---: |"]
+    for t in TABLES:
+        s = d["reps"][("lookup_hit", t, "uniform", HERO_LOAD)]
+        lines.append(f"| `{t}` | {rk.num(fmt_ns(s['median']), 'ns')} | {rk.num(fmt_ns(d['ins'][(t, 'uniform')]['median']), 'ns')} |")
+    lines.append("")
+    lines.append(f"Random 64-bit keys; median of {d['n']} runs. Spread and load average are in the report.")
+    lines.append(README_END)
+    return "\n".join(lines)
 
 
-def legend_html():
-    items = "".join(f'<span><span class="key" style="background:{COLORS[t]}"></span>{esc(t)}</span>' for t in ORDER)
-    return f'<div class="legend hb-legend" aria-hidden="true">{items}</div>'
+def update_readme(path, d, facts, machine):
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    if README_START not in text or README_END not in text:
+        raise SystemExit(f"{path} has no {README_START} … {README_END} block")
+    head, rest = text.split(README_START, 1)
+    tail = rest.split(README_END, 1)[1]
+    pathlib.Path(path).write_text(head + readme_block(d, facts, machine) + tail, encoding="utf-8")
 
 
-def two_panel_figure(fid, title, sub, extra_controls=""):
-    view = ('<div class="seg" role="radiogroup" aria-label="View" data-hb-view>'
-            '<button role="radio" aria-checked="true" data-value="chart">Chart</button>'
-            '<button role="radio" aria-checked="false" data-value="table">Table</button></div>')
-    return f"""<figure class="figure" id="{fid}" aria-labelledby="{fid}-h">
-  <div class="fig-head"><div><h3 id="{fid}-h">{title}</h3><p class="sub">{sub}</p></div>{extra_controls}</div>
-  {legend_html()}
-  <div id="{fid}-plots" class="hb-pair">
-    <div><h4>Random keys</h4><div id="{fid}-uniform"></div></div>
-    <div><h4>Sequential keys</h4><div id="{fid}-sequential"></div></div>
-  </div>
-  <div id="{fid}-table" hidden></div>
-  <div class="toolbar">{view}</div>"""  # caller adds the figcaption and closes </figure>
+# ---------------------------------------------------------------- page
+
+def evidence_rows(d, facts, src_sha, res_sha):
+    def blob(rel, sha, span=None):
+        anchor = ""
+        if span:
+            anchor = f"#L{span[0]}" + (f"-L{span[1]}" if span[1] != span[0] else "")
+        return f"{REPO_URL}/blob/{sha}/{rel}{anchor}"
+
+    bench_href = blob("results/bench.json", res_sha)
+    lat_href = blob("results/latency.json", res_sha)
+    fuzz = line_of("tests/fuzz_test.cpp", "constexpr std::uint64_t kSeeds", "kOpsPerSeed")
+    swiss = line_of("include/hashbench/swiss_map.h", "// Swiss-table style map", "// power of two.")
+    mix = line_of("include/hashbench/hash.h", "constexpr std::uint64_t mix64", "return x;")
+    stdmap = line_of("bench/common.h", "// std::unordered_map with the same calls", "class StdMap")
+    sw, std = d["sw"], d["std"]
+    m_sw, m_std = d["miss"][SUBJECT], d["miss"][BASELINE]
+    i_sw, i_std = d["ins"][(SUBJECT, "uniform")], d["ins"][(BASELINE, "uniform")]
+    total_fuzz = facts["fuzz_seeds"] * facts["fuzz_ops"] * facts["fuzz_shapes"]
+    return [
+        ("E1", f"{SUBJECT} {ns(sw['median'])} vs {BASELINE} {ns(std['median'])} per successful lookup at "
+               f"{load_pct(HERO_LOAD)} load, {runs_text(d['n'])}", "results/bench.json (lookup_hit/…/uniform/0.70)",
+         bench_href, "Measured"),
+        ("E2", f"{SUBJECT} lookups {ratio_text(d['ratio'])} faster; slowest {SUBJECT} run vs fastest {BASELINE} run "
+               f"{ratio_text(d['ratio_floor'])}", "ratios of E1 statistics", bench_href, "Derived"),
+        ("E3", f"Miss p99 {ns(m_sw['p99'])} ({SUBJECT}) vs {ns(m_std['p99'])} ({BASELINE}) at "
+               f"{load_pct(d['lat_load'])} load, median of {d['passes']} passes", "results/latency.json", lat_href,
+         "Measured"),
+        ("E4", f"Insert {ns(i_sw['median'])} vs {ns(i_std['median'])} per key, {int(d['big']):,} random keys",
+         "results/bench.json (insert/…)", bench_href, "Measured"),
+        ("E5", f"{BASELINE} inserts sequential keys {ratio_text(1 / d['ins_seq'][BASELINE])} faster than random keys",
+         "ratio of E4-style medians", bench_href, "Derived"),
+        ("E6", f"0 mismatches: {facts['fuzz_seeds']} seeds × {facts['fuzz_ops']:,} operations × "
+               f"{facts['fuzz_shapes']} key shapes = {total_fuzz:,} per map, checked against {BASELINE}",
+         f"tests/fuzz_test.cpp:{fuzz[0]}–{fuzz[1]}, run by ctest in CI (release and ASan + UBSan)",
+         blob("tests/fuzz_test.cpp", src_sha, fuzz), "Test"),
+        ("E7", f"{SUBJECT} compares {facts['group']} control bytes per step with 64-bit bit tricks, no intrinsics",
+         f"include/hashbench/swiss_map.h:{swiss[0]}–{swiss[1]}", blob("include/hashbench/swiss_map.h", src_sha, swiss),
+         "Code"),
+        ("E8", "Open-addressing maps mix keys with the splitmix64 finalizer; the baseline uses std::hash as shipped",
+         f"include/hashbench/hash.h:{mix[0]}–{mix[1]}; bench/common.h:{stdmap[0]}–{stdmap[1]}",
+         blob("include/hashbench/hash.h", src_sha, mix), "Code"),
+    ]
 
 
-def card(label, value, unit, cmp, foot, href):
-    return (f'<a class="card span-4" href="{href}"><span class="label">{label}</span>'
-            f'<span class="metric num">{value} <span class="unit">{unit}</span></span>'
-            f'<span class="cmp">{cmp}</span><span class="foot">{foot}</span></a>')
+def prose(content):
+    """Body paragraph held to the reading measure."""
+    return rk.tag("p", content, class_="prose")
 
 
-def build_page(bench, latency, machine, command, sha, generated_at):
-    st = stats(bench)
+def build_page(bench, latency, machine, command, src_sha, res_sha):
+    d = derive(bench, latency, machine)
+    facts = facts_from_sources()
+    ev = {row[0]: row for row in evidence_rows(d, facts, src_sha, res_sha)}
+    R = rk.ref
     ctx, lc = bench["context"], latency["context"]
-    reps = repetitions(st)
-    slots = int(ctx.get("slots", lc["slots"]))
-    L = f"{CARD_LOAD:.2f}"
-    S, B = "SwissMap", "std::unordered_map"
-    run_date = (ctx.get("date") or generated_at)[:10]
+    sw, std, n = d["sw"], d["std"], d["n"]
+    runs = runs_text(n)
+    slots = int(ctx["slots"])
+    cpu = machine["cpu"]
+    lb = loadavg_text(d["load_before"])
+    la = loadavg_text(d["load_after"])
+    bench_href, lat_href = ev["E1"][3], ev["E3"][3]
+    total_fuzz = facts["fuzz_seeds"] * facts["fuzz_ops"] * facts["fuzz_shapes"]
+    lin_num, lin_den = facts["max_load"]["LinearMap"]
+    sw_num, sw_den = facts["max_load"]["SwissMap"]
 
-    hit_s, hit_b = med(st, "lookup_hit", S, "uniform", L), med(st, "lookup_hit", B, "uniform", L)
-    if hit_s is None or hit_b is None:
-        raise ValueError("results lack lookup_hit at load 0.70 for SwissMap and std::unordered_map")
-    hs, hb = get(st, "lookup_hit", S, "uniform", L), get(st, "lookup_hit", B, "uniform", L)
-    miss_s, miss_b = med(st, "lookup_miss", S, "uniform", L), med(st, "lookup_miss", B, "uniform", L)
-    big = params(st, "insert", "uniform")[-1]
-    ins_s, ins_b = med(st, "insert", S, "uniform", big), med(st, "insert", B, "uniform", big)
-    ins_seq_s, ins_seq_b = med(st, "insert", S, "sequential", big), med(st, "insert", B, "sequential", big)
-    ch_seq_s, ch_seq_b = med(st, "churn", S, "sequential", L), med(st, "churn", B, "sequential", L)
-    ch_uni_s, ch_uni_b = med(st, "churn", S, "uniform", L), med(st, "churn", B, "uniform", L)
-    rh85 = med(st, "churn", "RobinHoodMap", "uniform", "0.85")
-    lead = swiss_leads_from(st, ("lookup_hit", "lookup_miss"), ("uniform", "sequential"))
-    std_seq_churn = std_wins_all(st, "churn", "sequential")
-    grew = grown_tables(bench, "uniform", slots) + [t for t in grown_tables(bench, "sequential", slots)
-                                                    if t not in grown_tables(bench, "uniform", slots)]
-    lat_hit = {r[0]: r for r in latency_rows(latency, "hit", CARD_LOAD)}
-    lat_miss = {r[0]: r for r in latency_rows(latency, "miss", CARD_LOAD)}
-    tails_below = (S in lat_hit and B in lat_hit and S in lat_miss and B in lat_miss
-                   and lat_hit[S][3] < lat_hit[B][1] and lat_miss[S][3] < lat_miss[B][1])
-    rh70 = med(st, "churn", "RobinHoodMap", "uniform", L)
-    churn_fig = ("RobinHoodMap's churn cost roughly doubles between 70 % and 85 % full"
-                 if rh85 and rh70 and rh85 >= 1.8 * rh70 else "Erase + insert cost by load factor")
-    std_ins = [med(st, "insert", B, "uniform", p) for p in params(st, "insert", "uniform")]
-    insert_fig = ("std::unordered_map's insert cost rises with table size on random keys"
-                  if all(a is not None and b is not None and b > a for a, b in zip(std_ins, std_ins[1:]))
-                  else "Insert cost by number of keys")
-    low = LOADS[0]
-    beaten_low = sorted({t for o in ("lookup_hit", "lookup_miss") for d in ("uniform", "sequential")
-                         for t in OPEN_TABLES if t != S and med(st, o, t, d, low) is not None
-                         and med(st, o, S, d, low) is not None and med(st, o, t, d, low) <= med(st, o, S, d, low)})
-    low_note = (f" At {pct(low)} full, {' and '.join(beaten_low)} match or beat it in some cases."
-                if beaten_low else "")
-    lookup_fig = (f"SwissMap's line is lowest from {pct(lead)} full upward" if lead
-                  else "Lookup time by load factor")
-    others = [t for t in TABLES if t != S]
-    lat_sep = all(S in rows and all(t in rows and rows[S][3] < rows[t][1] for t in others)
-                  for rows in (lat_hit, lat_miss))
-    lat_fig = ("SwissMap's p99 is below every other table's p50" if lat_sep
-               else "Latency percentiles by table")
-    seq_ins_note = (f"On sequential keys it is the fastest at {fmt_count(big)} ({f3(ins_seq_b)} ns against "
-                    f"{f3(ins_seq_s)} ns for SwissMap)." if fastest_table(st, "insert", "sequential", big) == B else "")
-    tick = lc["clock_tick_ns"]
-    quantum = tick / lc["batch"]
+    hero = rk.hero(
+        eyebrow="Data structures · C++20 · Benchmark",
+        title="hashbench",
+        subtitle=Raw("Three open-addressing hash maps written from scratch — linear probing, Robin Hood and a "
+                     "Swiss-table design — checked against <code>std::unordered_map</code> and timed on the same keys."),
+        value=ratio_text(d["ratio"]),
+        label=Raw(f"faster successful lookups for {SUBJECT} than <code>{BASELINE}</code>, "
+                  f"{load_pct(HERO_LOAD)} full{R('E2')}"),
+        support=Raw(f"{ns(sw['median'])} vs {ns(std['median'])} per lookup, {runs}{R('E1')}"),
+        context=(f"Random 64-bit keys, {d['keys_at']:,} entries in {slots:,} slots; one thread on an {cpu}; "
+                 f"load average {d['load_before'][0]:.1f} at the start (shared machine)." if d["load_before"] else
+                 f"Random 64-bit keys, {d['keys_at']:,} entries in {slots:,} slots; one thread on an {cpu}."),
+        actions=[("Source", REPO_URL, True), ("Run the benchmark", "#reproduce", False)],
+        figure=rk.join([rk.tag("p", f"Successful lookup at {load_pct(HERO_LOAD)} load, {runs}", class_="card-label"),
+                        rk.variants(hero_chart(d, "hero-d", 398), hero_chart(d, "hero-t", 640),
+                                    hero_chart(d, "hero-p", 290))]),
+    )
 
-    hero_ratio = ratio(hit_b, hit_s)
-    h1 = f"SwissMap finds random keys {hero_ratio} faster than std::<wbr>unordered_map"
-    lookup_h2 = (f"From {pct(lead)} full upward, SwissMap has the fastest lookups on both key patterns"
-                 if lead else "No single table has the fastest lookups at every load")
-    churn_h2 = ("Churn: SwissMap is cheapest on random keys, but std::unordered_map wins on sequential keys"
-                if std_seq_churn and fastest_table(st, "churn", "uniform", L) == S
-                else "Erase-plus-insert churn cost depends on the key pattern")
-    insert_h2 = (f"Building {fmt_count(big)} random keys from empty, SwissMap takes {f3(ins_s)} ns per insert "
-                 f"and {B} {f3(ins_b)} ns")
-    lat_h2 = ("SwissMap's p99 lookup time is below std::unordered_map's median" if tails_below
-              else "Per-lookup latency percentiles at 70 % load")
+    nav = rk.toc([("findings", "Findings"), ("design", "Designs"), ("lookup", "Lookups"), ("misses", "Misses"),
+                  ("inserts", "Inserts"), ("correctness", "Correctness"), ("methodology", "Method"),
+                  ("limitations", "Limits"), ("reproduce", "Reproduce"), ("evidence", "Evidence")])
 
-    data = chart_data(st, latency)
-    data["reps"] = reps
-    data_json = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
-
-    wb = max(hit_s, hit_b)
-    paired = (f'<div class="paired" role="img" aria-label="Successful lookup, random keys, {CARD_LOAD:.0%} full: '
-              f'SwissMap {f3(hit_s)} ns, {B} {f3(hit_b)} ns, median of {reps} runs. Lower is better.">'
-              f'<span class="who">SwissMap<small>built here</small></span>'
-              f'<span class="track"><span class="b" style="background:var(--series-1);width:{hit_s / wb * 70:.1f}%"></span>'
-              f'<span class="v num">{f3(hit_s)} ns</span></span>'
-              f'<span class="who">{B}<small>libc++ baseline</small></span>'
-              f'<span class="track"><span class="b" style="background:var(--series-2);width:{hit_b / wb * 70:.1f}%"></span>'
-              f'<span class="v num">{f3(hit_b)} ns</span></span></div>')
-
-    cards = "".join([
-        card(f"Unsuccessful lookup, {pct(L)} full", f3(miss_s), "ns",
-             f"vs {f3(miss_b)} ns for {B} ({ratio(miss_b, miss_s)} faster)",
-             f"Random keys · median of {reps} runs", "#lookup"),
-        card(f"Insert {fmt_count(big)} keys from empty", f3(ins_s), "ns/key",
-             f"vs {f3(ins_b)} ns for {B} ({ratio(ins_b, ins_s)} faster)",
-             f"Random keys · resizes included · median of {reps}", "#insert"),
-        card(f"Where {B} wins", f3(ch_seq_b), "ns",
-             f"per erase + insert on sequential keys, vs {f3(ch_seq_s)} ns for SwissMap",
-             f"{pct(L)} full · libc++ hashes integers to themselves", "#churn")
-        if ch_seq_b < ch_seq_s else
-        card("Erase + insert, sequential keys", f3(ch_seq_s), "ns",
-             f"vs {f3(ch_seq_b)} ns for {B}", f"{pct(L)} full · median of {reps}", "#churn"),
+    m_sw, m_std = d["miss"][SUBJECT], d["miss"][BASELINE]
+    i_sw, i_std = d["ins"][(SUBJECT, "uniform")], d["ins"][(BASELINE, "uniform")]
+    findings = rk.bento([
+        (8, 2, rk.join([
+            rk.tag("h3", f"{SUBJECT} checks {facts['group']} slots with one comparison", class_="card-heading"),
+            Raw(f'<div style="max-width:360px;margin:4px 0 12px">{swar_svg("mini", 340, facts["group"])}</div>'),
+            rk.tag("p", Raw(f"Each slot has a one-byte tag. A probe loads {facts['group']} tags as one 64-bit integer "
+                            f"and flags matches with bit arithmetic, so most slots are ruled out without reading "
+                            f"their keys.{R('E7')} <a href=\"#design\">The three designs</a>")),
+        ])),
+        (4, 1, rk.join([
+            rk.tag("h3", f"Checked against {BASELINE}", class_="card-heading"),
+            rk.metric("Fuzzed operations per map, 0 mismatches", count(total_fuzz)),
+            rk.tag("p", Raw(f"Random inserts, erases and lookups compared step by step with the standard map; "
+                            f"also run under ASan and UBSan in CI.{R('E6')}")),
+        ])),
+        (4, 3, rk.join([
+            rk.tag("h3", "Slowest 1% of misses", class_="card-heading"),
+            rk.comparison([(SUBJECT, m_sw["p99"], ns(m_sw["p99"]), True),
+                           (BASELINE, m_std["p99"], ns(m_std["p99"]), False)], max(m_sw["p99"], m_std["p99"])),
+            rk.tag("p", Raw(f"p99 of {lc['batch']}-lookup batches for absent keys, {load_pct(d['lat_load'])} "
+                            f"load.{R('E3')} <a href=\"#misses\">Percentiles</a>")),
+        ])),
+        (4, 4, rk.join([
+            rk.tag("h3", "Insert per key", class_="card-heading"),
+            rk.comparison([(SUBJECT, i_sw["median"], ns(i_sw["median"]), True),
+                           (BASELINE, i_std["median"], ns(i_std["median"]), False)],
+                          max(i_sw["median"], i_std["median"])),
+            rk.tag("p", Raw(f"Building {int(d['big']):,} random keys from empty, growth included.{R('E4')}")),
+        ])),
+        (4, 5, rk.join([
+            rk.tag("h3", "Sequential keys help only the baseline", class_="card-heading"),
+            rk.metric(f"{BASELINE} insert time, sequential vs random keys", f"−{pct(1 - d['ins_seq'][BASELINE])}"),
+            rk.tag("p", Raw(f"The open-addressing maps scramble keys on purpose, so key order barely moves "
+                            f"them.{R('E5')} <a href=\"#inserts\">Why</a>")),
+        ])),
     ])
+    findings_sec = rk.section("findings", "What the measurements show", findings, eyebrow="Findings")
 
-    def row_stats(r):
-        return f"median {f3(r['median'])} ns, fastest {f3(r['min'])} ns, standard deviation {f3(r.get('sd', 0))} ns"
+    # Designs
+    design_rows = []
+    rule = {"LinearMap": "Next slot on collision",
+            "RobinHoodMap": "Next slot; a newcomer farther from home takes the slot",
+            "SwissMap": f"Groups of {facts['group']} slots, filtered by one-byte tags"}
+    for t in OPEN_TABLES:
+        num, den = facts["max_load"][t]
+        design_rows.append([Raw(f"<code>{esc(t)}</code>"), rule[t], f"{num}/{den} ({num / den * 100:.1f}%)"])
+    design_rows.append([Raw(f"<code>{esc(BASELINE)}</code>"), "Linked list per bucket (separate chaining)",
+                        "1.0 (default max_load_factor)"])
+    design_body = rk.join([
+        prose(Raw(f"All three maps store keys and values directly in one array (open addressing) and share one "
+                        f"API. A key's hash picks a home slot; on a collision the map probes further slots until it "
+                        f"finds the key or an empty slot. The baseline instead allocates a node per entry and chains "
+                        f"nodes per bucket. Every measured lookup uses a table fixed at {slots:,} slots, so the load "
+                        f"factor — entries ÷ slots — is the only variable.")),
+        rk.table("The four tables and their growth limits", ["Table", "Collision rule", "Grows past load"],
+                 design_rows, wrap_cols={1}),
+        prose(Raw(f"LinearMap grows at {lin_num / lin_den * 100:.0f}% full, so it has no point at {load_pct(d['loads'][-1])}. "
+                        f"Robin Hood and SwissMap allow {sw_num / sw_den * 100:.1f}%.")),
+    ])
+    design_sec = rk.section("design", "Open addressing keeps every entry in one array", design_body, eyebrow="Primer")
 
-    shows = [
-        f"On random keys at {pct(L)} full, SwissMap's median successful lookup is {f3(hit_s)} ns against "
-        f"{f3(hit_b)} ns for {B}.",
-        f"Building {fmt_count(big)} random keys takes SwissMap {f3(ins_s)} ns per insert and {B} {f3(ins_b)} ns.",
-    ] + ([
-        "On sequential keys, std::unordered_map's identity hash makes it the cheapest table for churn.",
-    ] if std_seq_churn else []) + [
-    ]
-    not_shows = [
-        "Other machines or compilers: one Apple M5 Pro laptop, Apple LLVM, libc++.",
-        "Real key distributions: keys are seeded random or consecutive integers.",
-        "Keys or values other than uint64_t, or memory use.",
-        f"Statistical certainty: {reps} repetitions in one session; a rerun moves the ratios.",
-    ]
-    env = [
-        ("CPU", f"{machine['cpu']}, {machine['logical_cpus']} logical CPUs"),
-        ("OS", f"{machine['os']} ({machine['arch']})"),
-        ("Compiler", ctx.get("compiler", lc["compiler"])),
-        ("Flags", f"{ctx.get('cxx_flags', lc['cxx_flags'])}, C++20"),
-        ("Google Benchmark", ctx.get("library_version", "n/a")),
-        ("Repetitions", f"{reps}, interleaved in random order"),
-        ("Key seed", str(lc["seed"])),
-        ("Table size", f"{slots:,} slots for lookups and churn"),
-        ("Load average at start", ", ".join(f"{v:.1f}" for v in ctx.get("load_avg", [])) or "n/a"),
-        ("Run date", run_date),
-        ("Run commit", sha[:12]),
-        ("Data", "results/bench.json, results/latency.json, results/machine.json"),
-    ]
-    env_rows = "".join(f'<tr><th scope="row">{esc(k)}</th><td>{esc(v)}</td></tr>' for k, v in env)
-    grew_note = (f" {' and '.join(grew)} doubled capacity during churn at some load, because live entries "
-                 "plus tombstones passed the growth limit." if grew else "")
+    # Lookups by load
+    loads = d["loads"]
+    always = all(t == SUBJECT for t in d["fastest_at"].values())
+    lo_load, hi_load = loads[0], loads[-1]
+    curve = d["sw_curve"]
+    take1 = (f"{SUBJECT}'s median rises only from {ns(curve[0])} to {ns(curve[-1])} between {load_pct(lo_load)} "
+             f"and {load_pct(hi_load)} full")
+    head1 = (f"{SUBJECT} has the fastest lookups at every load tested" if always
+             else "Lookup time by load factor")
+    std_band = [d["reps"][("lookup_hit", BASELINE, "uniform", p)] for p in loads]
+    widest = max((s["max"] / s["median"] - 1, t, p) for t in TABLES for p in loads
+                 if ("lookup_hit", t, "uniform", p) in d["reps"] for s in [d["reps"][("lookup_hit", t, "uniform", p)]])
+    phone_note = Raw(f'<p class="card-label">Phone view: {SUBJECT} and {esc(BASELINE)}; the table has all four.</p>')
+    fig1 = rk.figure(
+        "fig-lookup", take1,
+        rk.variants(band_chart(d, "lk-d", 1000, 400, TABLES), band_chart(d, "lk-t", 640, 340, TABLES),
+                    rk.join([phone_note, band_chart(d, "lk-p", 300, 280, [SUBJECT, BASELINE])])),
+        Raw(f"Successful lookups of random keys in a {slots:,}-slot table, probe order shuffled; median of {n} "
+            f"interleaved repetitions of {d['lookup_iters']:,} lookups each. Bands for {SUBJECT} and {BASELINE} span "
+            f"the fastest to the slowest repetition; the data table has every range. The widest band is {widest[1]} at {load_pct(widest[2])}, whose "
+            f"slowest run was {pct(widest[0])} above its median — consistent with interference from other "
+            f"processes on a shared machine.{R('E1')}"),
+        question="How does lookup time change as the table fills?",
+        table=rk.data_table("Successful lookup, ns", ["Table", "Load", "Median", "Min", "Max"],
+                            [[t, load_pct(p), fmt_ns(s["median"]), fmt_ns(s["min"]), fmt_ns(s["max"])]
+                             for t in TABLES for p in loads if ("lookup_hit", t, "uniform", p) in d["reps"]
+                             for s in [d["reps"][("lookup_hit", t, "uniform", p)]]], numeric={2, 3, 4}),
+        data_href=bench_href)
+    lookup_sec = rk.section(
+        "lookup", head1, rk.join([
+            fig1,
+            prose(Raw(f"The baseline's median rises from {ns(std_band[0]['median'])} to "
+                            f"{ns(std_band[-1]['median'])} across the same loads. Every lookup in it follows a "
+                            f"pointer to a separately allocated node, and more entries mean more nodes competing "
+                            f"for cache. The open-addressing maps read from one array, and {SUBJECT} usually needs "
+                            f"one group of tags plus one key comparison — consistent with its flatter curve, though "
+                            f"cache misses were not counted. Even the slowest {SUBJECT} run at "
+                            f"{load_pct(HERO_LOAD)} beat the fastest {BASELINE} run by "
+                            f"{ratio_text(d['ratio_floor'])}.{R('E2')}")),
+        ]), eyebrow="Lookups")
 
-    lookup_op_seg = ('<div class="seg" role="radiogroup" aria-label="Lookup type" id="lookup-op">'
-                     '<button role="radio" aria-checked="true" data-value="lookup_hit">Successful</button>'
-                     '<button role="radio" aria-checked="false" data-value="lookup_miss">Unsuccessful</button></div>')
+    # Misses
+    rows = [(t, d["miss"][t]) for t in TABLES if t in d["miss"]]
+    best_p99 = min(rows, key=lambda r: r[1]["p99"])
+    fig2 = rk.figure(
+        "fig-misses",
+        f"{best_p99[0]}'s slowest 1% of misses take {ns(best_p99[1]['p99'])} or less at "
+        f"{load_pct(d['lat_load'])} load" if best_p99[0] == SUBJECT else
+        f"Miss latency percentiles at {load_pct(d['lat_load'])} load",
+        rk.variants(ladder(d, "ms-d", 1000), ladder(d, "ms-t", 640), ladder(d, "ms-p", 300)),
+        Raw(f"Lookups of keys that are absent, random keys, {load_pct(d['lat_load'])} load. Each sample times a "
+            f"batch of {lc['batch']} lookups and divides by {lc['batch']}, because one lookup is shorter than the "
+            f"{rk.num(format(lc['clock_tick_ns'], '.0f'), 'ns')} clock tick; resolution is about {rk.num(format(d['resolution'], '.1f'), 'ns')} per "
+            f"lookup, and batching hides single-lookup outliers. {lc['batches']:,} batches per pass; each percentile "
+            f"is the median across {d['passes']} passes.{R('E3')}"),
+        question="How bad is the tail when the key is not there?",
+        table=rk.data_table("Unsuccessful lookup percentiles, ns", ["Table", "p50", "p90", "p99"],
+                            [[t, fmt_ns(s["p50"]), fmt_ns(s["p90"]), fmt_ns(s["p99"])] for t, s in rows],
+                            numeric={1, 2, 3}),
+        data_href=lat_href)
+    lin = d["miss"].get("LinearMap")
+    widest_tail = max(rows, key=lambda r: r[1]["p99"] - r[1]["p50"])[0]
+    miss_text = ("A miss is the worst case for open addressing: the probe runs until it reaches an empty slot. "
+                 f"{SUBJECT} stops at the first group of {facts['group']} that holds an empty tag, so long runs of "
+                 f"full slots cost it whole groups at a time rather than one slot each.")
+    if lin and widest_tail == "LinearMap":
+        miss_text += (f" LinearMap has the widest gap between median and p99 ({ns(lin['p50'])} to "
+                      f"{ns(lin['p99'])}), consistent with the long clusters that linear probing forms as the "
+                      f"table fills.")
+    misses_sec = rk.section("misses", f"{SUBJECT} keeps the miss tail lowest" if best_p99[0] == SUBJECT
+                            else "Miss latency percentiles",
+                            rk.join([fig2, rk.tag("p", miss_text)]), eyebrow="Tail latency")
 
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Hash map benchmark · Allen Wang</title>
-<meta name="description" content="Three open-addressing hash maps written in C++20, benchmarked against std::unordered_map on lookups, churn and inserts across load factors.">
-<link rel="icon" href="data:,">
-<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)">
-<script>try{{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}}catch(e){{}}</script>
-<link rel="stylesheet" href="kit/report.css">
-<style>{LOCAL_CSS}</style>
-<script src="kit/report.js" defer></script>
-<script src="kit/charts.js" defer></script>
-</head>
-<body>
-<a class="skip" href="#main">Skip to content</a>
-<header class="bar"><nav class="wrap" aria-label="Report">
-  <a class="back" href="{HUB}">← Allen Wang</a>
-  <span class="title" aria-hidden="true">Hash map benchmark</span>
-  <a class="pill" href="{REPO}">Code ↗</a>
-</nav></header>
-<main id="main">
-  <section class="hero wrap" aria-labelledby="h1">
-    <p class="eyebrow">Benchmark · C++20</p>
-    <h1 id="h1">{h1}</h1>
-    <p class="lede">Three open-addressing hash maps written from scratch (LinearMap, RobinHoodMap and SwissMap), timed against libc++'s <span class="mono">{B}</span> on 64-bit integer keys.</p>
-    <p class="conditions"><span class="key">Synthetic keys</span><span>Median of {reps} interleaved runs</span><span>Apple M5 Pro, one machine</span></p>
-    <div class="ratio"><span class="fig">{hero_ratio}</span><span class="cap">Successful lookups in a table {pct(L)} full, random keys: SwissMap against libc++'s {B}.</span></div>
-    {paired}
-    <p class="caveat"><b>{"Noisy point" if hs.get("sd", 0) > 0.2 * hs["median"] else "Spread"}.</b> SwissMap's {reps} runs here: {row_stats(hs)}; {B}: {row_stats(hb)}. This is one benchmark session, and a rerun gives a different ratio.</p>
-  </section>
+    # Inserts
+    seq_std = d["ins_seq"][BASELINE]
+    open_change = max(abs(1 - d["ins_seq"][t]) for t in OPEN_TABLES)
+    fig3 = rk.figure(
+        "fig-inserts",
+        f"{BASELINE} inserts sequential keys {ratio_text(1 / seq_std)} faster than random ones; the "
+        f"open-addressing maps change by {pct(open_change)} or less",
+        rk.variants(insert_chart(d, "in-d", 1000), insert_chart(d, "in-t", 640), insert_chart(d, "in-p", 300)),
+        Raw(f"Time to build a map of {int(d['big']):,} keys from empty, divided by the key count; includes every growth "
+            f"step. Sequential keys are 1, 2, 3, …; random keys are 63-bit values from seed {ctx['seed']}. Median of "
+            f"{n} repetitions, whiskers min–max.{R('E4')}{R('E5')}"),
+        question="Does key order change insert cost?",
+        table=rk.data_table("Insert, ns per key", ["Table", "Keys", "Median", "Min", "Max"],
+                            [[t, DIST_LABEL[dist], fmt_ns(s["median"]), fmt_ns(s["min"]), fmt_ns(s["max"])]
+                             for t in TABLES for dist in ("uniform", "sequential") for s in [d["ins"][(t, dist)]]],
+                            numeric={2, 3, 4}),
+        data_href=bench_href)
+    seq_lk = d["seq_lookup"][BASELINE]
+    insert_text = rk.join([
+        prose(Raw(f"The open-addressing maps pass every key through the splitmix64 finalizer, which spreads "
+                        f"1, 2, 3, … across the table as if they were random.{R('E8')} The baseline uses "
+                        f"<code>std::hash&lt;uint64_t&gt;</code> as a caller gets it; in libc++, the standard library "
+                        f"Apple clang uses here, that hash returns the integer unchanged.")),
+        prose(Raw(f"With an identity hash, consecutive keys land in consecutive buckets, so no two keys share "
+                        f"a bucket and nodes allocated one after another sit near each other in memory. That is "
+                        f"consistent with the sequential speed-up above and with sequential lookups at "
+                        f"{load_pct(HERO_LOAD)} load taking {pct(seq_lk)} of the random-key time; the benchmark does "
+                        f"not measure bucket occupancy or cache misses directly. The same identity hash would "
+                        f"cluster badly in an open-addressing table, which is why these maps mix first.")),
+    ])
+    inserts_sec = rk.section("inserts", "Sequential keys speed up std::unordered_map, not the open-addressing maps",
+                             rk.join([fig3, insert_text]), eyebrow="Inserts")
 
-  <section class="wrap" aria-label="Key results">
-    <div class="bento">{cards}</div>
-  </section>
+    # Correctness
+    corr_body = rk.join([
+        prose(Raw(f"A seeded random program of inserts, overwrites, erases, lookups and clears runs against "
+                        f"each map and <code>std::unordered_map</code> side by side; every return value and the size "
+                        f"must agree after every step, and a final walk must visit exactly the reference's entries. "
+                        f"That is {facts['fuzz_seeds']} seeds × {facts['fuzz_ops']:,} operations for each of "
+                        f"{facts['fuzz_shapes']} key shapes (small range, keys with the low 20 bits zero, full 64-bit), "
+                        f"{total_fuzz:,} operations per map.{R('E6')}")),
+        prose(Raw("Separate tests check Robin Hood's ordering invariant after every operation, that tombstones "
+                        "stay bounded under churn, and growth and reserve behaviour. CI builds with GCC and Clang "
+                        "on Linux and Apple clang on macOS, and repeats the tests under AddressSanitizer and "
+                        "UndefinedBehaviorSanitizer.")),
+    ])
+    corr_sec = rk.section("correctness", f"Every map agrees with {BASELINE} on {count(total_fuzz)} random operations",
+                          corr_body, eyebrow="Correctness")
 
-  <section class="s wrap" id="lookup" aria-labelledby="h-lookup">
-    <p class="eyebrow">Lookups</p>
-    <h2 id="h-lookup">{lookup_h2}</h2>
-    <p class="lede">SwissMap compares 8 one-byte tags at once before it reads a key, so a lookup rarely touches more than one key.{low_note}</p>
-    {two_panel_figure("f-lookup", lookup_fig, f"Median ns per lookup · {slots:,} slots · {reps} runs per point", lookup_op_seg)}
-    <p class="vh" aria-live="polite" id="lookup-live"></p>
-    <figcaption>Lines are medians of {reps} repetitions; shaded bands span ±1 standard deviation, cut off at the fastest repetition. Lower is better. LinearMap stops at {pct(L)} because that is its maximum load.</figcaption>
-    </figure>
-  </section>
+    # Methodology
+    method = rk.methodology([
+        ("Hardware", f"{cpu}, {machine['logical_cpus']} logical CPUs; one benchmark thread"),
+        ("Operating system", f"{machine['os']} ({machine['arch']})"),
+        ("Compiler", Raw(f"{esc(ctx['compiler'])}, <code>{esc(ctx['cxx_flags'])}</code>, C++20, CMake release preset")),
+        ("Harness", f"Google Benchmark {ctx['library_version']}; random interleaving of repetitions"),
+        ("Code measured", Raw(f'<a class="src" href="{REPO_URL}/tree/{esc(src_sha)}">{esc(src_sha[:7])}</a>')),
+        ("Results committed in", Raw(f'<a class="src" href="{REPO_URL}/tree/{esc(res_sha)}">{esc(res_sha[:7])}</a>')),
+        ("Data", f"Synthetic keys from seed {ctx['seed']}: random 63-bit keys or 1…n; absent keys have bit 63 set"),
+        ("Table size", f"{slots:,} slots for every lookup run; load = entries ÷ slots"),
+        ("Repetitions", f"{n} per benchmark" + (f" ({d['n_max']} for some)" if d["n_max"] != n else "")),
+        ("Aggregation", "median across repetitions; min and max shown as band or whiskers; wall-clock time"),
+        ("Latency timer", f"std::chrono::steady_clock around {lc['batch']}-lookup batches; tick "
+                          f"{rk.num(format(lc['clock_tick_ns'], '.0f'), 'ns')}; {lc['batches']:,} batches × {d['passes']} passes; "
+                          f"percentiles per pass (nearest rank), median across passes"),
+        ("Load average", f"{lb} before, {la} after (1 / 5 / {rk.num(15, 'min')})" if lb and la else lb),
+        ("Run date", ctx["date"][:10]),
+    ])
+    method_sec = rk.section("methodology", "Methodology", method, eyebrow="Conditions")
 
-  <section class="s wrap" id="churn" aria-labelledby="h-churn">
-    <p class="eyebrow">Erase-heavy churn</p>
-    <h2 id="h-churn">{churn_h2}</h2>
-    <p class="lede">libc++ hashes an integer to itself, so consecutive keys land in consecutive buckets with no collisions. The open-addressing maps scramble keys on purpose, which costs them that free spread. On random keys at {pct(L)} full, an erase plus insert costs {f3(ch_uni_s)} ns in SwissMap and {f3(ch_uni_b)} ns in {B}.</p>
-    {two_panel_figure("f-churn", churn_fig, f"Median ns per erase + insert · {reps} runs per point")}
-    <figcaption>Each operation erases one key and inserts a new one, keeping the load roughly constant. Lines are medians; bands span ±1 standard deviation, cut off at the fastest run. At {pct('0.85')}, RobinHoodMap takes {f3(rh85)} ns on random keys.{grew_note}</figcaption>
-    </figure>
-  </section>
+    limits = rk.limitations([
+        ("One machine, one compiler.", f"All numbers come from an {cpu} with Apple clang and libc++; another CPU or "
+                                       f"standard library can change both the ratio and the sequential-key effect."),
+        ("Shared machine.", f"Load average was {lb} when the run started, so other processes competed for the CPU. "
+                            f"Medians resist that better than single runs; bands show how far it reached."
+         if lb else "Load average not recorded."),
+        ("Batch-averaged percentiles.", f"Tail figures describe {lc['batch']}-lookup averages, not single lookups."),
+        ("Fixed key and value types.", "Keys and values are uint64_t; no strings, iterators or custom allocators."),
+        ("Synthetic keys.", "Random and sequential keys only; real key sets with structure may hash differently."),
+    ])
+    limits_sec = rk.section("limitations", "Results cover one machine, one compiler and synthetic keys", limits,
+                            eyebrow="Limitations")
 
-  <section class="s wrap" id="insert" aria-labelledby="h-insert">
-    <p class="eyebrow">Building a table</p>
-    <h2 id="h-insert">{insert_h2}</h2>
-    <p class="lede">Each run starts from an empty table and includes every resize. {B} allocates a node for every entry, and its cost per random-key insert climbs from {f3(std_ins[0])} ns at {fmt_count(params(st, "insert", "uniform")[0])} keys to {f3(ins_b)} ns at {fmt_count(big)}. {seq_ins_note}</p>
-    {two_panel_figure("f-insert", insert_fig, f"Median ns per insert, resizes included · {reps} runs per point")}
-    <figcaption>The x axis doubles 3 times between ticks (1K to 4M keys, log scale). Lines are medians; bands span ±1 standard deviation, cut off at the fastest run.</figcaption>
-    </figure>
-  </section>
+    steps_html = rk.reproduce([
+        ("Create a local environment with the pinned CMake, Ninja, clang-format and jsonschema.",
+         "scripts/setup.sh && source .venv/bin/activate"),
+        ("Build in Release and run the tests (downloads GoogleTest and Google Benchmark). Expect "
+         "“100% tests passed”.", "cmake --workflow --preset release"),
+        (f"Run the benchmark ({n} interleaved repetitions; set HB_REPS to change) and the latency tool, then rebuild "
+         f"this page, the card and the README table from results/.", "scripts/run_bench.sh"),
+        ("Sanitizer build (Debug, ASan + UBSan), tests only.", "cmake --workflow --preset sanitize"),
+        ("Check that the page's numbers match the committed results.",
+         'python3 -m unittest discover -s scripts -p "test_*.py"'),
+    ])
+    repro_sec = rk.section("reproduce", "Reproduce it in five commands", steps_html, eyebrow="Reproduce",
+                           intro=Raw(f'Commands run from a clone of <a class="src" href="{REPO_URL}">{REPO}</a>.'))
 
-  <section class="s wrap" id="latency" aria-labelledby="h-lat">
-    <p class="eyebrow">Per-lookup latency</p>
-    <h2 id="h-lat">{lat_h2}</h2>
-    <p class="lede">The clock ticks every {tick:.0f} ns, too coarse for a single lookup, so each sample times a batch of {lc['batch']} lookups and divides by {lc['batch']} ({lc['batches']:,} batches per table, {pct(L)} full, random keys).</p>
-    <figure class="figure" aria-labelledby="f-lat-h">
-      <div class="fig-head"><div><h3 id="f-lat-h">{lat_fig}</h3><p class="sub">ns per lookup, batch means · {lc['batches']:,} batches · resolution about {quantum:.1f} ns</p></div></div>
-      <div id="lat-plot"></div><div id="lat-table" hidden></div>
-      <div class="toolbar"><div class="seg" role="radiogroup" aria-label="View" data-view-toggle><button role="radio" aria-checked="true" data-value="chart">Chart</button><button role="radio" aria-checked="false" data-value="table">Table</button></div></div>
-    <figcaption>Each line runs from p50 (filled dot) to p99 (ring); p90 is in the table and tooltip. Best of {lc['passes']} pass{'es' if lc['passes'] != 1 else ''} by median.</figcaption>
-    </figure>
-    <p class="caveat"><b>Batch means.</b> Each sample is the mean of {lc['batch']} lookups, so a single slow lookup is diluted. The true single-lookup tail is longer than shown.</p>
-  </section>
+    ev_table = rk.table("Evidence ledger", ["ID", "Claim", "Source", "Class"],
+                        [[Raw(f'<span id="evidence-{eid.lower()}">{eid}</span>'), claim,
+                          Raw(f'<a class="src" href="{esc(href)}">{esc(src)}</a>'), cls]
+                         for eid, claim, src, href, cls in ev.values()], wrap_cols={1, 2})
+    ev_sec = rk.section("evidence", "Every number traces to a committed file", ev_table, eyebrow="Sources")
 
-  <section class="s wrap" id="method" aria-labelledby="h-method">
-    <p class="eyebrow">Methodology</p>
-    <h2 id="h-method">How this was measured</h2>
-    <div class="prose" style="margin-top:24px">
-      <p>Lookups and churn use a table pre-sized to {slots:,} slots and filled to a load factor of 25, 50, 70 or 85 %, so load is the only variable. Keys are 64-bit integers, either drawn from a seeded generator (random) or consecutive (sequential). Misses use keys that are guaranteed absent.</p>
-      <p>Google Benchmark ran every case {reps} times in random interleaved order. The page reports the median of those {reps} runs. The fastest run and the standard deviation are in every table; the bench code also records the fastest run because it is the least disturbed by other processes.</p>
-    </div>
-    <div class="two">
-      <div><h3>What this shows</h3><ul>{''.join(f'<li>{s}</li>' for s in shows)}</ul></div>
-      <div><h3>What it doesn't show</h3><ul>{''.join(f'<li>{s}</li>' for s in not_shows)}</ul></div>
-    </div>
-  </section>
-
-  <section class="s wrap" id="reproduce" aria-labelledby="h-repro">
-    <p class="eyebrow">Reproduce</p>
-    <h2 id="h-repro">Run it yourself</h2>
-    <div class="codewrap"><pre><code>git clone {REPO}.git
-cd hashbench
-scripts/setup.sh                     # local venv with pinned CMake and Ninja
-source .venv/bin/activate
-cmake --workflow --preset release    # build and run the tests
-scripts/run_bench.sh                 # benchmarks + this page (about 4 minutes)</code></pre></div>
-    <details>
-      <summary>Environment of the published run · {len(env)} rows</summary>
-      <div class="tablewrap" tabindex="0" role="region" aria-label="Environment table"><table><thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead><tbody>{env_rows}</tbody></table></div>
-    </details>
-  </section>
-</main>
-<footer><div class="wrap"><span><a href="{HUB}">← Allen Wang</a><a href="{REPO}">Code ↗</a></span><span>Data from the run at commit <span class="mono">{sha[:7]}</span> · {run_date}</span></div></footer>
-<script type="application/json" id="hb-data">{data_json}</script>
-<script>{LOCAL_JS}</script>
-</body>
-</html>
-"""
+    main = rk.join([hero, nav, findings_sec, design_sec, lookup_sec, misses_sec, inserts_sec, corr_sec, method_sec,
+                    limits_sec, repro_sec, ev_sec])
+    footer = rk.footer(
+        Raw(f"Generated by <code>scripts/make_report.py</code> from <code>results/</code> committed in "
+            f"{esc(res_sha[:7])} · code {esc(src_sha[:7])} · run {esc(ctx['date'][:10])} on {esc(cpu)}"),
+        Raw(f'<a href="{HOME_URL}">Allen Wang</a> · <a href="{REPO_URL}">Source</a>'))
+    return rk.page(
+        title="hashbench · Allen Wang",
+        description=(f"Three open-addressing hash maps in C++20 against std::unordered_map: {SUBJECT} lookups "
+                     f"{ratio_text(d['ratio'])} faster at {load_pct(HERO_LOAD)} load ({runs}, one thread, {cpu})."),
+        canonical=PAGE_URL,
+        header=rk.report_header(HOME_URL, "← Allen Wang", [("Source", REPO_URL)]),
+        main=main, footer=footer)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--results", required=True)
-    ap.add_argument("--site", required=True)
-    ap.add_argument("--command", required=True)
-    ap.add_argument("--sha", help="commit that produced the run (default: git HEAD)")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--results", default="results")
+    ap.add_argument("--site", default="site")
+    ap.add_argument("--command", default="scripts/run_bench.sh")
+    ap.add_argument("--readme", help="rewrite the results block between the README markers")
     args = ap.parse_args()
 
     bench, latency, machine = load_results(args.results)
-    sha = args.sha or git_sha()
-    generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rel = os.path.relpath(os.path.abspath(os.path.join(args.results, "bench.json")), ROOT)
+    # The page names the commit that holds these results and the commit that was
+    # measured; both are computed, never typed. Uncommitted results fall back to
+    # the measured commit until they are committed and the page is rebuilt.
+    src_sha = machine.get("git_sha") or git_last_commit(rel) or "0" * 40
+    res_sha = git_last_commit(rel) or src_sha
+    d = derive(bench, latency, machine)
     os.makedirs(args.site, exist_ok=True)
     with open(os.path.join(args.site, "index.html"), "w", encoding="utf-8") as f:
-        f.write(build_page(bench, latency, machine, args.command, sha, generated_at))
+        f.write(build_page(bench, latency, machine, args.command, src_sha, res_sha))
     with open(os.path.join(args.site, "card.json"), "w", encoding="utf-8") as f:
-        json.dump(build_card(latency, args.command, sha, generated_at), f, indent=1, allow_nan=False)
+        json.dump(build_card(d, latency, args.command, res_sha, utc_stamp(bench["context"]["date"])), f,
+                  indent=1, allow_nan=False, ensure_ascii=False)
         f.write("\n")
+    if args.readme:
+        update_readme(args.readme, d, facts_from_sources(), machine)
 
 
 if __name__ == "__main__":
